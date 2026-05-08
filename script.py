@@ -1,0 +1,335 @@
+from __future__ import annotations
+
+import argparse
+import os
+import shutil
+import sys
+import tempfile
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+from threading import Event, local
+from typing import Callable
+
+
+class _NullTextIO:
+    encoding = "utf-8"
+    errors = "replace"
+
+    def write(self, text: object) -> int:
+        return len(str(text)) if text is not None else 0
+
+    def flush(self) -> None:
+        pass
+
+    def isatty(self) -> bool:
+        return False
+
+
+def ensure_std_streams() -> None:
+    """PyInstaller --windowed sets stdout/stderr to None; Whisper expects writable streams."""
+    if sys.stdout is None:
+        sys.stdout = _NullTextIO()  # type: ignore[assignment]
+    if sys.stderr is None:
+        sys.stderr = _NullTextIO()  # type: ignore[assignment]
+
+
+ensure_std_streams()
+
+import torch
+import whisper
+from pydub import AudioSegment
+from pydub.utils import make_chunks
+
+
+ProgressCallback = Callable[[str, int | None, int | None], None]
+_thread_state = local()
+
+
+class TranscriptionCancelled(Exception):
+    """Raised when transcription is cancelled by the GUI."""
+
+
+def _bundled_path(name: str) -> Path | None:
+    base_dir = getattr(sys, "_MEIPASS", None)
+    if not base_dir:
+        return None
+
+    path = Path(base_dir) / name
+    return path if path.exists() else None
+
+
+def configure_ffmpeg() -> None:
+    """Make bundled or system ffmpeg visible to pydub and Whisper."""
+    candidates = [
+        os.environ.get("FFMPEG_BINARY"),
+        str(_bundled_path("ffmpeg.exe") or ""),
+        str(Path(sys.executable).with_name("ffmpeg.exe")),
+        str(Path(__file__).resolve().parent / "ffmpeg.exe"),
+        shutil.which("ffmpeg"),
+        r"C:\ffmpeg\bin\ffmpeg.exe",
+    ]
+
+    ffmpeg_path = next((Path(item) for item in candidates if item and Path(item).exists()), None)
+    if not ffmpeg_path:
+        return
+
+    ffmpeg_dir = str(ffmpeg_path.parent)
+    os.environ["PATH"] = ffmpeg_dir + os.pathsep + os.environ.get("PATH", "")
+    AudioSegment.converter = str(ffmpeg_path)
+
+
+def _model_root() -> Path | None:
+    candidates = [
+        _bundled_path("models"),
+        Path(sys.executable).resolve().parent / "models",
+        Path(__file__).resolve().parent / "models",
+    ]
+    return next((path for path in candidates if path and path.exists()), None)
+
+
+def _emit(
+    progress_callback: ProgressCallback | None,
+    message: str,
+    current: int | None = None,
+    total: int | None = None,
+) -> None:
+    if progress_callback:
+        progress_callback(message, current, total)
+    else:
+        print(message)
+
+
+def _check_cancel(cancel_event: Event | None) -> None:
+    if cancel_event and cancel_event.is_set():
+        raise TranscriptionCancelled("Операция отменена пользователем.")
+
+
+def split_audio(
+    audio_path: str | Path,
+    output_dir: str | Path,
+    chunk_length_ms: int = 60_000,
+    progress_callback: ProgressCallback | None = None,
+    cancel_event: Event | None = None,
+) -> list[Path]:
+    """Split an audio file into temporary WAV chunks."""
+    configure_ffmpeg()
+    _check_cancel(cancel_event)
+
+    audio_path = Path(audio_path)
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    _emit(progress_callback, "Чтение аудиофайла...")
+    audio = AudioSegment.from_file(str(audio_path))
+    chunks = make_chunks(audio, chunk_length_ms)
+
+    chunk_paths: list[Path] = []
+    total = len(chunks)
+    for index, chunk in enumerate(chunks, start=1):
+        _check_cancel(cancel_event)
+        chunk_path = output_dir / f"chunk_{index:04d}.wav"
+        chunk.export(str(chunk_path), format="wav")
+        chunk_paths.append(chunk_path)
+        _emit(progress_callback, f"Подготовлен фрагмент {index}/{total}", index, total)
+
+    return chunk_paths
+
+
+def resolve_device(device: str = "auto") -> str:
+    normalized = device.lower().strip()
+    if normalized == "auto":
+        return "cuda" if torch.cuda.is_available() else "cpu"
+    if normalized == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError("CUDA недоступна на этом компьютере.")
+    if normalized not in {"cpu", "cuda"}:
+        raise ValueError("Устройство должно быть auto, cpu или cuda.")
+    return normalized
+
+
+def _load_model(model_name: str, resolved_device: str):
+    model_root = _model_root()
+    load_kwargs = {"download_root": str(model_root)} if model_root else {}
+    return whisper.load_model(model_name, device=resolved_device, **load_kwargs)
+
+
+def _get_thread_model(model_name: str, resolved_device: str):
+    key = (model_name, resolved_device)
+    if getattr(_thread_state, "model_key", None) != key:
+        _thread_state.model = _load_model(model_name, resolved_device)
+        _thread_state.model_key = key
+    return _thread_state.model
+
+
+def _transcribe_chunk(
+    chunk_index: int,
+    chunk_path: Path,
+    model_name: str,
+    language: str | None,
+    resolved_device: str,
+    cancel_event: Event | None = None,
+) -> tuple[int, str]:
+    _check_cancel(cancel_event)
+    model = _get_thread_model(model_name, resolved_device)
+    _check_cancel(cancel_event)
+    result = model.transcribe(
+        str(chunk_path),
+        language=language or None,
+        fp16=resolved_device == "cuda",
+    )
+    return chunk_index, result.get("text", "").strip()
+
+
+def recognize_chunks_whisper(
+    chunk_paths: list[Path],
+    model_name: str = "small",
+    language: str | None = "ru",
+    device: str = "auto",
+    max_workers: int = 1,
+    progress_callback: ProgressCallback | None = None,
+    cancel_event: Event | None = None,
+) -> str:
+    """Recognize speech from prepared chunks with Whisper."""
+    _check_cancel(cancel_event)
+    if max_workers < 1:
+        raise ValueError("Количество потоков должно быть больше нуля.")
+
+    resolved_device = resolve_device(device)
+    total = len(chunk_paths)
+    workers = min(max_workers, total) if total else 1
+
+    if resolved_device == "cuda" and workers > 1:
+        _emit(progress_callback, "CUDA: многопоточность отключена для экономии VRAM.")
+        workers = 1
+
+    _emit(
+        progress_callback,
+        f"Загрузка модели Whisper: {model_name} ({resolved_device}), потоков: {workers}...",
+    )
+    _emit(progress_callback, "Распознавание текста...", 0, total)
+
+    completed = 0
+    recognized_by_index: dict[int, str] = {}
+
+    if workers == 1:
+        model = _load_model(model_name, resolved_device)
+        _thread_state.model = model
+        _thread_state.model_key = (model_name, resolved_device)
+
+        for index, chunk_path in enumerate(chunk_paths, start=1):
+            _check_cancel(cancel_event)
+            _emit(progress_callback, f"Распознавание фрагмента {index}/{total}", completed, total)
+            _, text = _transcribe_chunk(
+                index,
+                chunk_path,
+                model_name,
+                language,
+                resolved_device,
+                cancel_event,
+            )
+            recognized_by_index[index] = text
+            completed += 1
+            _emit(progress_callback, f"Готов фрагмент {index}/{total}", completed, total)
+    else:
+        _emit(progress_callback, "CPU: каждый поток загрузит свою копию модели.")
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            futures = {
+                executor.submit(
+                    _transcribe_chunk,
+                    index,
+                    chunk_path,
+                    model_name,
+                    language,
+                    resolved_device,
+                    cancel_event,
+                ): index
+                for index, chunk_path in enumerate(chunk_paths, start=1)
+            }
+
+            for future in as_completed(futures):
+                _check_cancel(cancel_event)
+                index, text = future.result()
+                recognized_by_index[index] = text
+                completed += 1
+                _emit(progress_callback, f"Готов фрагмент {index}/{total}", completed, total)
+
+    return "\n".join(
+        recognized_by_index[index]
+        for index in sorted(recognized_by_index)
+        if recognized_by_index[index]
+    )
+
+
+def convert_audio_to_text(
+    audio_path: str | Path,
+    output_file: str | Path,
+    chunk_length_ms: int = 60_000,
+    model_name: str = "small",
+    language: str | None = "ru",
+    device: str = "auto",
+    max_workers: int = 1,
+    progress_callback: ProgressCallback | None = None,
+    cancel_event: Event | None = None,
+) -> str:
+    """Split audio, transcribe it, and save UTF-8 text output."""
+    audio_path = Path(audio_path)
+    output_file = Path(output_file)
+
+    if not audio_path.exists():
+        raise FileNotFoundError(f"Файл не найден: {audio_path}")
+    if chunk_length_ms <= 0:
+        raise ValueError("Длина фрагмента должна быть больше нуля.")
+    if max_workers < 1:
+        raise ValueError("Количество потоков должно быть больше нуля.")
+
+    output_file.parent.mkdir(parents=True, exist_ok=True)
+
+    with tempfile.TemporaryDirectory(prefix="audiototext_") as temp_dir:
+        chunk_paths = split_audio(
+            audio_path,
+            temp_dir,
+            chunk_length_ms=chunk_length_ms,
+            progress_callback=progress_callback,
+            cancel_event=cancel_event,
+        )
+        if not chunk_paths:
+            raise ValueError("Не удалось подготовить аудиофрагменты.")
+
+        text = recognize_chunks_whisper(
+            chunk_paths,
+            model_name=model_name,
+            language=language,
+            device=device,
+            max_workers=max_workers,
+            progress_callback=progress_callback,
+            cancel_event=cancel_event,
+        )
+
+    output_file.write_text(text, encoding="utf-8")
+    _emit(progress_callback, f"Текст сохранен: {output_file}")
+    return text
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Convert audio to text with Whisper.")
+    parser.add_argument("audio_path", help="Path to the audio file.")
+    parser.add_argument("output_file", help="Path to the UTF-8 text output file.")
+    parser.add_argument("--chunk-seconds", type=int, default=60)
+    parser.add_argument("--model", default="small")
+    parser.add_argument("--language", default="ru")
+    parser.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda"])
+    parser.add_argument("--workers", type=int, default=1)
+    args = parser.parse_args()
+
+    convert_audio_to_text(
+        args.audio_path,
+        args.output_file,
+        chunk_length_ms=args.chunk_seconds * 1000,
+        model_name=args.model,
+        language=args.language,
+        device=args.device,
+        max_workers=args.workers,
+    )
+
+
+if __name__ == "__main__":
+    main()

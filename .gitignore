@@ -1,0 +1,16 @@
+.venv/
+.idea/
+__pycache__/
+*.py[cod]
+
+build/
+dist/
+build_fixed/
+dist_fixed/
+
+models/
+*.pt
+*.download
+
+*.log
+*.tmp

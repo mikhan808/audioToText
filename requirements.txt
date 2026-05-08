@@ -1,0 +1,4 @@
+openai-whisper==20250625
+pydub==0.25.1
+torch==2.9.0
+pyinstaller==6.20.0
