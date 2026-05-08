@@ -160,12 +160,26 @@ def split_audio(
     return chunk_paths
 
 
-def resolve_device(device: str = "auto") -> str:
+def _is_cuda_available(backend: str) -> bool:
+    if backend == BACKEND_OPENAI:
+        return torch.cuda.is_available()
+
+    try:
+        import ctranslate2
+
+        return ctranslate2.get_cuda_device_count() > 0
+    except Exception:
+        return False
+
+
+def resolve_device(device: str = "auto", backend: str = BACKEND_OPENAI) -> str:
     normalized = device.lower().strip()
     if normalized == "auto":
-        return "cuda" if torch.cuda.is_available() else "cpu"
-    if normalized == "cuda" and not torch.cuda.is_available():
-        raise RuntimeError("CUDA недоступна на этом компьютере.")
+        return "cuda" if _is_cuda_available(backend) else "cpu"
+    if normalized == "cuda" and not _is_cuda_available(backend):
+        if backend == BACKEND_OPENAI:
+            raise RuntimeError("CUDA недоступна для OpenAI Whisper через Torch.")
+        raise RuntimeError("CUDA недоступна для Faster-Whisper через CTranslate2.")
     if normalized not in {"cpu", "cuda"}:
         raise ValueError("Устройство должно быть auto, cpu или cuda.")
     return normalized
@@ -219,15 +233,24 @@ def _load_model(
     if resolved_device == "cpu" and max_workers > 1:
         cpu_threads = max(1, (os.cpu_count() or 1) // max_workers)
 
-    return WhisperModel(
-        model_ref,
-        device=resolved_device,
-        compute_type=compute_type,
-        cpu_threads=cpu_threads,
-        num_workers=1,
-        download_root=str(_model_root()) if _model_root() else None,
-        local_files_only=local_files_only,
-    )
+    try:
+        return WhisperModel(
+            model_ref,
+            device=resolved_device,
+            compute_type=compute_type,
+            cpu_threads=cpu_threads,
+            num_workers=1,
+            download_root=str(_model_root()) if _model_root() else None,
+            local_files_only=local_files_only,
+        )
+    except Exception as exc:
+        if resolved_device == "cuda":
+            raise RuntimeError(
+                "Не удалось запустить Faster-Whisper на CUDA. "
+                "Проверьте драйвер NVIDIA, CUDA/cuDNN DLL и compute type "
+                f"({compute_type}). Исходная ошибка: {exc}"
+            ) from exc
+        raise
 
 
 def _get_thread_model(
@@ -300,7 +323,7 @@ def recognize_chunks_whisper(
         raise ValueError("Количество потоков должно быть больше нуля.")
 
     normalized_backend = _normalize_backend(backend)
-    resolved_device = resolve_device(device)
+    resolved_device = resolve_device(device, normalized_backend)
     total = len(chunk_paths)
     workers = min(max_workers, total) if total else 1
 

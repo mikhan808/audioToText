@@ -40,3 +40,11 @@ Experimental Faster-Whisper Russian model:
 ```
 
 The experimental backend uses `dvislobokov/faster-whisper-large-v3-turbo-russian`, a CTranslate2 model fine-tuned for Russian, through `faster-whisper`.
+
+GPU mode for Faster-Whisper:
+
+```powershell
+.\.venv\Scripts\python.exe .\script.py input.mp3 output.txt --backend faster --model ru-large-v3-turbo --device cuda --compute-type int8_float16 --language ru --workers 1
+```
+
+For OpenAI Whisper, CUDA depends on the installed Torch build. For Faster-Whisper, CUDA is handled by CTranslate2 and requires compatible NVIDIA driver/CUDA/cuDNN runtime libraries.

@@ -109,13 +109,15 @@ class AudioToTextApp(tk.Tk):
         ).grid(row=0, column=5, sticky="w", padx=(0, 16), pady=4)
 
         ttk.Label(options, text="Устройство").grid(row=0, column=6, sticky="w", padx=(0, 8), pady=4)
-        ttk.Combobox(
+        self.device_box = ttk.Combobox(
             options,
             textvariable=self.device_var,
             values=tuple(DEVICE_LABELS.keys()),
             state="readonly",
             width=10,
-        ).grid(row=0, column=7, sticky="w", pady=4)
+        )
+        self.device_box.grid(row=0, column=7, sticky="w", pady=4)
+        self.device_box.bind("<<ComboboxSelected>>", self._on_device_changed)
 
         ttk.Label(options, text="Язык").grid(row=1, column=0, sticky="w", padx=(0, 8), pady=4)
         ttk.Entry(options, textvariable=self.language_var, width=8).grid(row=1, column=1, sticky="w", padx=(0, 16), pady=4)
@@ -178,11 +180,26 @@ class AudioToTextApp(tk.Tk):
         if backend == BACKEND_FASTER:
             self.model_box.configure(values=FASTER_MODEL_NAMES)
             self.model_var.set(FASTER_MODEL_NAMES[0])
-            self.compute_type_var.set("int8")
         else:
             self.model_box.configure(values=OPENAI_MODELS)
             self.model_var.set("turbo")
             self.compute_type_var.set("default")
+        self._adjust_compute_type()
+
+    def _on_device_changed(self, _event: object | None = None) -> None:
+        self._adjust_compute_type()
+
+    def _adjust_compute_type(self) -> None:
+        backend = BACKEND_LABELS.get(self.backend_var.get(), BACKEND_FASTER)
+        if backend != BACKEND_FASTER:
+            return
+
+        device = DEVICE_LABELS.get(self.device_var.get(), "auto")
+        compute_type = self.compute_type_var.get()
+        if device == "cuda" and compute_type in {"int8", "default"}:
+            self.compute_type_var.set("int8_float16")
+        elif device in {"auto", "cpu"} and compute_type in {"float16", "int8_float16"}:
+            self.compute_type_var.set("int8")
 
     def _choose_audio(self) -> None:
         path = filedialog.askopenfilename(
