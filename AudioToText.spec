@@ -3,7 +3,7 @@
 from pathlib import Path
 import shutil
 
-from PyInstaller.utils.hooks import collect_data_files, collect_submodules
+from PyInstaller.utils.hooks import collect_data_files, collect_dynamic_libs, collect_submodules
 
 
 project_dir = Path(SPECPATH)
@@ -13,13 +13,21 @@ binaries = []
 hiddenimports = []
 
 datas += collect_data_files("whisper")
+datas += collect_data_files("faster_whisper")
 hiddenimports += collect_submodules("whisper")
+hiddenimports += collect_submodules("faster_whisper")
+hiddenimports += collect_submodules("ctranslate2")
 hiddenimports += collect_submodules("tiktoken_ext")
+binaries += collect_dynamic_libs("ctranslate2")
+binaries += collect_dynamic_libs("onnxruntime")
 
 models_dir = project_dir / "models"
 if models_dir.exists():
     for model_file in models_dir.glob("*.pt"):
         datas.append((str(model_file), "models"))
+    for model_path in models_dir.iterdir():
+        if model_path.is_dir():
+            datas.append((str(model_path), f"models/{model_path.name}"))
 
 
 def add_binary_from_path(name: str) -> None:

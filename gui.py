@@ -7,15 +7,27 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
-from script import TranscriptionCancelled, convert_audio_to_text
+from script import (
+    BACKEND_FASTER,
+    BACKEND_OPENAI,
+    FASTER_MODEL_NAMES,
+    OPENAI_MODELS,
+    TranscriptionCancelled,
+    convert_audio_to_text,
+)
 
 
-MODEL_NAMES = ("tiny", "base", "small", "medium", "large", "turbo")
+BACKEND_LABELS = {
+    "Faster-Whisper RU": BACKEND_FASTER,
+    "OpenAI Whisper": BACKEND_OPENAI,
+}
+BACKEND_NAMES_BY_VALUE = {value: label for label, value in BACKEND_LABELS.items()}
 DEVICE_LABELS = {
     "Авто": "auto",
     "CPU": "cpu",
     "CUDA": "cuda",
 }
+COMPUTE_TYPES = ("int8", "int8_float16", "float16", "float32", "default")
 
 
 class AudioToTextApp(tk.Tk):
@@ -23,8 +35,8 @@ class AudioToTextApp(tk.Tk):
         super().__init__()
 
         self.title("AudioToText")
-        self.geometry("820x580")
-        self.minsize(740, 520)
+        self.geometry("900x620")
+        self.minsize(820, 560)
 
         self.worker: threading.Thread | None = None
         self.cancel_event = threading.Event()
@@ -33,11 +45,13 @@ class AudioToTextApp(tk.Tk):
 
         self.audio_var = tk.StringVar()
         self.output_var = tk.StringVar()
-        self.model_var = tk.StringVar(value="small")
+        self.backend_var = tk.StringVar(value=BACKEND_NAMES_BY_VALUE[BACKEND_FASTER])
+        self.model_var = tk.StringVar(value=FASTER_MODEL_NAMES[0])
         self.language_var = tk.StringVar(value="ru")
         self.chunk_seconds_var = tk.IntVar(value=60)
         self.workers_var = tk.IntVar(value=1)
         self.device_var = tk.StringVar(value="Авто")
+        self.compute_type_var = tk.StringVar(value="int8")
         self.status_var = tk.StringVar(value="Готово")
 
         self._build_ui()
@@ -61,22 +75,52 @@ class AudioToTextApp(tk.Tk):
 
         options = ttk.Frame(form)
         options.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(12, 0))
-        for column in range(10):
-            options.columnconfigure(column, weight=1 if column in {1, 3, 5, 7, 9} else 0)
+        for column in range(8):
+            options.columnconfigure(column, weight=1 if column in {1, 3, 5, 7} else 0)
 
-        ttk.Label(options, text="Модель").grid(row=0, column=0, sticky="w", padx=(0, 8), pady=4)
-        ttk.Combobox(
+        ttk.Label(options, text="Backend").grid(row=0, column=0, sticky="w", padx=(0, 8), pady=4)
+        backend_box = ttk.Combobox(
+            options,
+            textvariable=self.backend_var,
+            values=tuple(BACKEND_LABELS.keys()),
+            state="readonly",
+            width=18,
+        )
+        backend_box.grid(row=0, column=1, sticky="w", padx=(0, 16), pady=4)
+        backend_box.bind("<<ComboboxSelected>>", self._on_backend_changed)
+
+        ttk.Label(options, text="Модель").grid(row=0, column=2, sticky="w", padx=(0, 8), pady=4)
+        self.model_box = ttk.Combobox(
             options,
             textvariable=self.model_var,
-            values=MODEL_NAMES,
+            values=FASTER_MODEL_NAMES,
+            state="readonly",
+            width=28,
+        )
+        self.model_box.grid(row=0, column=3, sticky="w", padx=(0, 16), pady=4)
+
+        ttk.Label(options, text="Compute").grid(row=0, column=4, sticky="w", padx=(0, 8), pady=4)
+        ttk.Combobox(
+            options,
+            textvariable=self.compute_type_var,
+            values=COMPUTE_TYPES,
             state="readonly",
             width=12,
-        ).grid(row=0, column=1, sticky="w", padx=(0, 16), pady=4)
+        ).grid(row=0, column=5, sticky="w", padx=(0, 16), pady=4)
 
-        ttk.Label(options, text="Язык").grid(row=0, column=2, sticky="w", padx=(0, 8), pady=4)
-        ttk.Entry(options, textvariable=self.language_var, width=8).grid(row=0, column=3, sticky="w", padx=(0, 16), pady=4)
+        ttk.Label(options, text="Устройство").grid(row=0, column=6, sticky="w", padx=(0, 8), pady=4)
+        ttk.Combobox(
+            options,
+            textvariable=self.device_var,
+            values=tuple(DEVICE_LABELS.keys()),
+            state="readonly",
+            width=10,
+        ).grid(row=0, column=7, sticky="w", pady=4)
 
-        ttk.Label(options, text="Фрагмент, сек").grid(row=0, column=4, sticky="w", padx=(0, 8), pady=4)
+        ttk.Label(options, text="Язык").grid(row=1, column=0, sticky="w", padx=(0, 8), pady=4)
+        ttk.Entry(options, textvariable=self.language_var, width=8).grid(row=1, column=1, sticky="w", padx=(0, 16), pady=4)
+
+        ttk.Label(options, text="Фрагмент, сек").grid(row=1, column=2, sticky="w", padx=(0, 8), pady=4)
         ttk.Spinbox(
             options,
             from_=10,
@@ -84,9 +128,9 @@ class AudioToTextApp(tk.Tk):
             increment=10,
             textvariable=self.chunk_seconds_var,
             width=8,
-        ).grid(row=0, column=5, sticky="w", padx=(0, 16), pady=4)
+        ).grid(row=1, column=3, sticky="w", padx=(0, 16), pady=4)
 
-        ttk.Label(options, text="Потоки CPU").grid(row=0, column=6, sticky="w", padx=(0, 8), pady=4)
+        ttk.Label(options, text="Потоки CPU").grid(row=1, column=4, sticky="w", padx=(0, 8), pady=4)
         ttk.Spinbox(
             options,
             from_=1,
@@ -94,16 +138,7 @@ class AudioToTextApp(tk.Tk):
             increment=1,
             textvariable=self.workers_var,
             width=8,
-        ).grid(row=0, column=7, sticky="w", padx=(0, 16), pady=4)
-
-        ttk.Label(options, text="Устройство").grid(row=0, column=8, sticky="w", padx=(0, 8), pady=4)
-        ttk.Combobox(
-            options,
-            textvariable=self.device_var,
-            values=tuple(DEVICE_LABELS.keys()),
-            state="readonly",
-            width=10,
-        ).grid(row=0, column=9, sticky="w", pady=4)
+        ).grid(row=1, column=5, sticky="w", padx=(0, 16), pady=4)
 
         actions = ttk.Frame(self, padding=(16, 0, 16, 12))
         actions.grid(row=1, column=0, sticky="ew")
@@ -137,6 +172,17 @@ class AudioToTextApp(tk.Tk):
 
         self.progress = ttk.Progressbar(progress_frame, mode="determinate", maximum=100)
         self.progress.grid(row=0, column=0, sticky="ew")
+
+    def _on_backend_changed(self, _event: object | None = None) -> None:
+        backend = BACKEND_LABELS.get(self.backend_var.get(), BACKEND_FASTER)
+        if backend == BACKEND_FASTER:
+            self.model_box.configure(values=FASTER_MODEL_NAMES)
+            self.model_var.set(FASTER_MODEL_NAMES[0])
+            self.compute_type_var.set("int8")
+        else:
+            self.model_box.configure(values=OPENAI_MODELS)
+            self.model_var.set("turbo")
+            self.compute_type_var.set("default")
 
     def _choose_audio(self) -> None:
         path = filedialog.askopenfilename(
@@ -179,13 +225,15 @@ class AudioToTextApp(tk.Tk):
         self._set_running(True)
         self.last_output_path = output_path
 
+        backend = BACKEND_LABELS.get(self.backend_var.get(), BACKEND_FASTER)
         model_name = self.model_var.get()
         language = self.language_var.get().strip() or None
         device = DEVICE_LABELS.get(self.device_var.get(), "auto")
+        compute_type = self.compute_type_var.get()
 
         self.worker = threading.Thread(
             target=self._run_transcription,
-            args=(audio_path, output_path, chunk_seconds, workers, model_name, language, device),
+            args=(audio_path, output_path, chunk_seconds, workers, backend, model_name, language, device, compute_type),
             daemon=True,
         )
         self.worker.start()
@@ -227,9 +275,11 @@ class AudioToTextApp(tk.Tk):
         output_path: Path,
         chunk_seconds: int,
         workers: int,
+        backend: str,
         model_name: str,
         language: str | None,
         device: str,
+        compute_type: str,
     ) -> None:
         def progress_callback(message: str, current: int | None, total: int | None) -> None:
             self.events.put(("log", message))
@@ -245,6 +295,8 @@ class AudioToTextApp(tk.Tk):
                 language=language,
                 device=device,
                 max_workers=workers,
+                backend=backend,
+                compute_type=compute_type,
                 progress_callback=progress_callback,
                 cancel_event=self.cancel_event,
             )

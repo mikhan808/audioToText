@@ -9,6 +9,7 @@ GUI application for converting audio files to text with OpenAI Whisper.
 - offline Whisper model bundling during build
 - CPU multithreaded chunk recognition
 - CUDA support in single-worker mode
+- experimental Faster-Whisper backend with Russian fine-tuned CT2 models
 
 ## Build
 
@@ -31,3 +32,11 @@ The generated `dist`, `build`, `.venv`, and `models` folders are not stored in g
 ```powershell
 .\.venv\Scripts\python.exe .\script.py input.mp3 output.txt --model turbo --language ru --workers 2
 ```
+
+Experimental Faster-Whisper Russian model:
+
+```powershell
+.\.venv\Scripts\python.exe .\script.py input.mp3 output.txt --backend faster --model ru-large-v3-turbo --compute-type int8 --language ru --workers 2
+```
+
+The experimental backend uses `dvislobokov/faster-whisper-large-v3-turbo-russian`, a CTranslate2 model fine-tuned for Russian, through `faster-whisper`.

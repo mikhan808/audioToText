@@ -44,6 +44,31 @@ from pydub.utils import make_chunks
 ProgressCallback = Callable[[str, int | None, int | None], None]
 _thread_state = local()
 
+BACKEND_OPENAI = "openai"
+BACKEND_FASTER = "faster"
+BACKENDS = (BACKEND_OPENAI, BACKEND_FASTER)
+
+OPENAI_MODELS = ("tiny", "base", "small", "medium", "large", "turbo")
+FASTER_MODELS = {
+    "ru-large-v3-turbo": {
+        "repo_id": "dvislobokov/faster-whisper-large-v3-turbo-russian",
+        "local_dir": "faster-whisper-large-v3-turbo-russian",
+    },
+    "large-v3-turbo-ct2": {
+        "repo_id": "deepdml/faster-whisper-large-v3-turbo-ct2",
+        "local_dir": "faster-whisper-large-v3-turbo-ct2",
+    },
+    "large-v3": {
+        "repo_id": "Systran/faster-whisper-large-v3",
+        "local_dir": "faster-whisper-large-v3",
+    },
+    "distil-large-v3": {
+        "repo_id": "Systran/faster-distil-whisper-large-v3",
+        "local_dir": "faster-distil-whisper-large-v3",
+    },
+}
+FASTER_MODEL_NAMES = tuple(FASTER_MODELS)
+
 
 class TranscriptionCancelled(Exception):
     """Raised when transcription is cancelled by the GUI."""
@@ -146,16 +171,81 @@ def resolve_device(device: str = "auto") -> str:
     return normalized
 
 
-def _load_model(model_name: str, resolved_device: str):
+def _normalize_backend(backend: str) -> str:
+    normalized = backend.lower().strip()
+    if normalized in {"openai", "openai-whisper", "whisper"}:
+        return BACKEND_OPENAI
+    if normalized in {"faster", "faster-whisper", "ct2", "ctranslate2"}:
+        return BACKEND_FASTER
+    raise ValueError("Backend должен быть openai или faster.")
+
+
+def _resolve_faster_model_ref(model_name: str) -> str:
+    model_path = Path(model_name)
+    if model_path.exists():
+        return str(model_path)
+
+    model_info = FASTER_MODELS.get(model_name)
+    if not model_info:
+        return model_name
+
     model_root = _model_root()
-    load_kwargs = {"download_root": str(model_root)} if model_root else {}
-    return whisper.load_model(model_name, device=resolved_device, **load_kwargs)
+    if model_root:
+        local_dir = model_root / model_info["local_dir"]
+        if local_dir.exists():
+            return str(local_dir)
+
+    return model_info["repo_id"]
 
 
-def _get_thread_model(model_name: str, resolved_device: str):
-    key = (model_name, resolved_device)
+def _load_model(
+    backend: str,
+    model_name: str,
+    resolved_device: str,
+    compute_type: str = "default",
+    max_workers: int = 1,
+):
+    if backend == BACKEND_OPENAI:
+        model_root = _model_root()
+        load_kwargs = {"download_root": str(model_root)} if model_root else {}
+        return whisper.load_model(model_name, device=resolved_device, **load_kwargs)
+
+    from faster_whisper import WhisperModel
+
+    model_ref = _resolve_faster_model_ref(model_name)
+    model_ref_path = Path(model_ref)
+    local_files_only = model_ref_path.exists()
+    cpu_threads = 0
+    if resolved_device == "cpu" and max_workers > 1:
+        cpu_threads = max(1, (os.cpu_count() or 1) // max_workers)
+
+    return WhisperModel(
+        model_ref,
+        device=resolved_device,
+        compute_type=compute_type,
+        cpu_threads=cpu_threads,
+        num_workers=1,
+        download_root=str(_model_root()) if _model_root() else None,
+        local_files_only=local_files_only,
+    )
+
+
+def _get_thread_model(
+    backend: str,
+    model_name: str,
+    resolved_device: str,
+    compute_type: str,
+    max_workers: int,
+):
+    key = (backend, model_name, resolved_device, compute_type, max_workers)
     if getattr(_thread_state, "model_key", None) != key:
-        _thread_state.model = _load_model(model_name, resolved_device)
+        _thread_state.model = _load_model(
+            backend,
+            model_name,
+            resolved_device,
+            compute_type=compute_type,
+            max_workers=max_workers,
+        )
         _thread_state.model_key = key
     return _thread_state.model
 
@@ -163,20 +253,34 @@ def _get_thread_model(model_name: str, resolved_device: str):
 def _transcribe_chunk(
     chunk_index: int,
     chunk_path: Path,
+    backend: str,
     model_name: str,
     language: str | None,
     resolved_device: str,
+    compute_type: str,
+    max_workers: int,
     cancel_event: Event | None = None,
 ) -> tuple[int, str]:
     _check_cancel(cancel_event)
-    model = _get_thread_model(model_name, resolved_device)
+    model = _get_thread_model(backend, model_name, resolved_device, compute_type, max_workers)
     _check_cancel(cancel_event)
-    result = model.transcribe(
+
+    if backend == BACKEND_OPENAI:
+        result = model.transcribe(
+            str(chunk_path),
+            language=language or None,
+            fp16=resolved_device == "cuda",
+        )
+        return chunk_index, result.get("text", "").strip()
+
+    segments, _info = model.transcribe(
         str(chunk_path),
         language=language or None,
-        fp16=resolved_device == "cuda",
+        beam_size=5,
+        vad_filter=True,
     )
-    return chunk_index, result.get("text", "").strip()
+    text = "".join(segment.text for segment in segments).strip()
+    return chunk_index, text
 
 
 def recognize_chunks_whisper(
@@ -185,14 +289,17 @@ def recognize_chunks_whisper(
     language: str | None = "ru",
     device: str = "auto",
     max_workers: int = 1,
+    backend: str = BACKEND_OPENAI,
+    compute_type: str = "default",
     progress_callback: ProgressCallback | None = None,
     cancel_event: Event | None = None,
 ) -> str:
-    """Recognize speech from prepared chunks with Whisper."""
+    """Recognize speech from prepared chunks with OpenAI Whisper or Faster-Whisper."""
     _check_cancel(cancel_event)
     if max_workers < 1:
         raise ValueError("Количество потоков должно быть больше нуля.")
 
+    normalized_backend = _normalize_backend(backend)
     resolved_device = resolve_device(device)
     total = len(chunk_paths)
     workers = min(max_workers, total) if total else 1
@@ -201,9 +308,10 @@ def recognize_chunks_whisper(
         _emit(progress_callback, "CUDA: многопоточность отключена для экономии VRAM.")
         workers = 1
 
+    backend_title = "Faster-Whisper" if normalized_backend == BACKEND_FASTER else "OpenAI Whisper"
     _emit(
         progress_callback,
-        f"Загрузка модели Whisper: {model_name} ({resolved_device}), потоков: {workers}...",
+        f"Загрузка модели {backend_title}: {model_name} ({resolved_device}, {compute_type}), потоков: {workers}...",
     )
     _emit(progress_callback, "Распознавание текста...", 0, total)
 
@@ -211,9 +319,15 @@ def recognize_chunks_whisper(
     recognized_by_index: dict[int, str] = {}
 
     if workers == 1:
-        model = _load_model(model_name, resolved_device)
+        model = _load_model(
+            normalized_backend,
+            model_name,
+            resolved_device,
+            compute_type=compute_type,
+            max_workers=workers,
+        )
         _thread_state.model = model
-        _thread_state.model_key = (model_name, resolved_device)
+        _thread_state.model_key = (normalized_backend, model_name, resolved_device, compute_type, workers)
 
         for index, chunk_path in enumerate(chunk_paths, start=1):
             _check_cancel(cancel_event)
@@ -221,9 +335,12 @@ def recognize_chunks_whisper(
             _, text = _transcribe_chunk(
                 index,
                 chunk_path,
+                normalized_backend,
                 model_name,
                 language,
                 resolved_device,
+                compute_type,
+                workers,
                 cancel_event,
             )
             recognized_by_index[index] = text
@@ -237,9 +354,12 @@ def recognize_chunks_whisper(
                     _transcribe_chunk,
                     index,
                     chunk_path,
+                    normalized_backend,
                     model_name,
                     language,
                     resolved_device,
+                    compute_type,
+                    workers,
                     cancel_event,
                 ): index
                 for index, chunk_path in enumerate(chunk_paths, start=1)
@@ -267,6 +387,8 @@ def convert_audio_to_text(
     language: str | None = "ru",
     device: str = "auto",
     max_workers: int = 1,
+    backend: str = BACKEND_OPENAI,
+    compute_type: str = "default",
     progress_callback: ProgressCallback | None = None,
     cancel_event: Event | None = None,
 ) -> str:
@@ -300,6 +422,8 @@ def convert_audio_to_text(
             language=language,
             device=device,
             max_workers=max_workers,
+            backend=backend,
+            compute_type=compute_type,
             progress_callback=progress_callback,
             cancel_event=cancel_event,
         )
@@ -318,6 +442,8 @@ def main() -> None:
     parser.add_argument("--language", default="ru")
     parser.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda"])
     parser.add_argument("--workers", type=int, default=1)
+    parser.add_argument("--backend", default=BACKEND_OPENAI, choices=BACKENDS)
+    parser.add_argument("--compute-type", default="default")
     args = parser.parse_args()
 
     convert_audio_to_text(
@@ -328,6 +454,8 @@ def main() -> None:
         language=args.language,
         device=args.device,
         max_workers=args.workers,
+        backend=args.backend,
+        compute_type=args.compute_type,
     )
 
 
