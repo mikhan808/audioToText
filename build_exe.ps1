@@ -4,6 +4,7 @@ $projectRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $python = Join-Path $projectRoot ".venv\Scripts\python.exe"
 
 Set-Location $projectRoot
+$env:HF_HUB_DISABLE_XET = "1"
 
 if (-not (Test-Path $python)) {
     python -m venv .venv
